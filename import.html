@@ -2,7 +2,7 @@
 <html>
 <head>
   <meta charset="UTF-8" />
-  <title>VIP Import Tool v29</title>
+  <title>VIP Import Tool v30</title>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 
   <style>
@@ -364,7 +364,7 @@
 
 <div class="topbar">
   <div>
-    <h2>VIP Import Tool <span class="pill">v29 split raw columns</span></h2>
+    <h2>VIP Import Tool <span class="pill">v30 builder order & CSV</span></h2>
     <p>Upload builder Excel files or paste copied vendor-site table text. Use the checkboxes to choose which imports are visible in the output.</p>
     <button class="gear-btn inline-gear" onclick="openSettings()" title="Short name settings">⚙️ Short Names / Subdivision Fixes</button>
   </div>
@@ -422,6 +422,13 @@
   <div id="sourceList" class="source-list"></div>
 </div>
 
+<div class="card">
+  <h3>Subdivision Exclusions</h3>
+  <p>Hide a subdivision for its builder from current and future imports. Restore it below anytime. Exclusions are saved in this browser.</p>
+  <div class="row"><select id="excludeSubdivisionSelect" aria-label="Subdivision to exclude"></select><button onclick="excludeSelectedSubdivision()">Exclude Subdivision</button></div>
+  <div id="excludedSubdivisionList"></div>
+</div>
+<div class="row"><button id="exportCsvButton" onclick="exportJobsCsv()">Export Visible Jobs CSV</button></div>
 <div id="output"></div>
 
 <button class="gear-btn floating-gear" onclick="openSettings()">⚙️ Short Names</button>
@@ -1827,149 +1834,122 @@ function clearSources() {
 }
 
 // ===== RENDER OUTPUT =====
-function renderOutput() {
-  const visibleImports = imports.filter(i => i.enabled);
-  const allJobs = visibleImports.flatMap(i => i.jobs.map(j => ({
-    ...j,
-    subdivision: applyShortcutName(j.subdivision),
-    sourceName:i.name,
-    sourceBuilder:i.builder
-  }))).filter(j => !shouldHideDate(j.date));
-  const container = document.getElementById("output");
-
-  if (!allJobs.length) {
-    container.innerHTML = '<div class="card muted">No visible jobs yet. If you expected jobs, check Loaded Imports or Debug/Raw Data in ⚙️ settings.</div>'; 
-    return;
-  }
-
-  let meta = {
-    originals: 0,
-    recleans: 0,
-    labor: 0,
-    minDate: null,
-    maxDate: null
+const BUILDER_ORDER = ['pulte', 'drhorton', 'epcon', 'ryan', 'drees', 'fischer', 'arbor'];
+const BUILDER_NAMES = {pulte:'Pulte', drhorton:'DR Horton', epcon:'Epcon', ryan:'Ryan', drees:'Drees', fischer:'Fischer', arbor:'Arbor'};
+const EXCLUSIONS_KEY = 'vipImportExcludedSubdivisionsV30';
+let excludedSubdivisions = (() => {
+  try { const saved = JSON.parse(localStorage.getItem(EXCLUSIONS_KEY) || '[]'); return Array.isArray(saved) ? saved.filter(x => x && typeof x.builder === 'string' && typeof x.name === 'string') : []; }
+  catch (_) { return []; }
+})();
+const removedVisibleTasks = new Set();
+function builderLabel(builder) { return BUILDER_NAMES[builder] || builder; }
+function subdivisionKey(name) {
+  return String(name || '').replace(/\s*\*(Fischer|Arbor|Epcon)\s*$/i, '').trim().replace(/\s+/g, ' ').toLowerCase();
+}
+function isSubdivisionExcluded(builder, name) {
+  const names = [subdivisionKey(name), subdivisionKey(applyShortcutName(name))];
+  return excludedSubdivisions.some(x => x.builder === builder &&
+    [x.name, ...(x.aliases || [])].some(n => names.includes(subdivisionKey(n)) || names.includes(subdivisionKey(applyShortcutName(n)))));
+}
+function renderExclusions() {
+  const select = document.getElementById('excludeSubdivisionSelect');
+  const previous = select.value;
+  const options = new Map();
+  imports.forEach(src => src.jobs.forEach(job => {
+    if (isSubdivisionExcluded(src.builder, job.subdivision)) return;
+    const name = applyShortcutName(job.subdivision);
+    const key = JSON.stringify([src.builder, subdivisionKey(name)]);
+    if (!options.has(key)) options.set(key, {builder:src.builder, name, aliases:[]});
+    options.get(key).aliases.push(job.subdivision);
+  }));
+  select.innerHTML = '';
+  [...options.values()].sort((a,b) => builderLabel(a.builder).localeCompare(builderLabel(b.builder)) || a.name.localeCompare(b.name)).forEach(item => {
+    const option = document.createElement('option');
+    option.value = JSON.stringify(item);
+    option.textContent = `${builderLabel(item.builder)} — ${item.name}`;
+    select.appendChild(option);
+  });
+  if ([...select.options].some(o => o.value === previous)) select.value = previous;
+  if (!select.options.length) { const option = document.createElement('option'); option.value=''; option.textContent='No available subdivisions loaded'; select.appendChild(option); }
+  document.getElementById('excludedSubdivisionList').innerHTML = excludedSubdivisions.length ? excludedSubdivisions.map((item,index) =>
+    `<div class="row"><span>${escapeHtml(builderLabel(item.builder))} — ${escapeHtml(item.name)}</span><button class="tiny-btn" onclick="restoreSubdivision(${index})">Restore</button></div>`).join('') : '<div class="muted">No subdivisions excluded.</div>';
+}
+function excludeSelectedSubdivision() {
+  const value = document.getElementById('excludeSubdivisionSelect').value;
+  if (!value) return;
+  excludedSubdivisions.push(JSON.parse(value));
+  localStorage.setItem(EXCLUSIONS_KEY, JSON.stringify(excludedSubdivisions));
+  renderOutput();
+}
+function restoreSubdivision(index) {
+  excludedSubdivisions.splice(index,1);
+  localStorage.setItem(EXCLUSIONS_KEY, JSON.stringify(excludedSubdivisions));
+  renderOutput();
+}
+function builderRank(builder) { const rank = BUILDER_ORDER.indexOf(builder); return rank < 0 ? BUILDER_ORDER.length : rank; }
+function visibleTaskRows() {
+  const rows = [];
+  imports.filter(src => src.enabled).forEach(src => src.jobs.forEach((job,jobIndex) => {
+    if (shouldHideDate(job.date) || isSubdivisionExcluded(src.builder,job.subdivision)) return;
+    job.tasks.forEach((task,taskIndex) => {
+      const type = classifyTask(task);
+      const id = `${src.id}:${jobIndex}:${taskIndex}`;
+      if (!type || removedVisibleTasks.has(id)) return;
+      rows.push({...job, id, builder:src.builder, sourceName:src.name, subdivision:applyShortcutName(job.subdivision), type,
+        category:type === 'original' ? 'Original' : type === 'reclean' ? 'Reclean' : 'Labor',
+        task:taskText(task), raw:taskRawText(task)});
+    });
+  }));
+  const categoryRank = {Original:0, Reclean:1, Labor:2};
+  return rows.sort((a,b) => a.dateKey.localeCompare(b.dateKey) || categoryRank[a.category]-categoryRank[b.category] ||
+    builderRank(a.builder)-builderRank(b.builder) || a.subdivision.localeCompare(b.subdivision) || a.lot-b.lot || a.task.localeCompare(b.task));
+}
+function removeVisibleTask(id) { removedVisibleTasks.add(id); renderOutput(); }
+function jobsCsv(rows) {
+  const cells = value => {
+    let text = String(value ?? '');
+    if (/^[\s]*[=+@-]/.test(text)) text = "'" + text;
+    return '"' + text.replace(/"/g,'""') + '"';
   };
-
-  allJobs.forEach(job => {
-    if (!meta.minDate || job.date < meta.minDate) meta.minDate = job.date;
-    if (!meta.maxDate || job.date > meta.maxDate) meta.maxDate = job.date;
-
-    let hasOriginal = false;
-    let hasReclean = false;
-    let laborCount = 0;
-
-    job.tasks.forEach(t => {
-      const type = classifyTask(t);
-      if (type === "original") hasOriginal = true;
-      else if (type === "reclean") hasReclean = true;
-      else if (type) laborCount++;
-    });
-
-    if (hasOriginal) meta.originals++;
-    if (hasReclean) meta.recleans++;
-    meta.labor += laborCount;
+  const data = [['Date','Builder','Subdivision','Lot','Category','Task','Original Task','Source Import','Raw Source Data'],
+    ...rows.map(row => [row.dateKey,builderLabel(row.builder),row.subdivision,row.lot,row.category,row.type,row.task,row.sourceName,row.raw])];
+  return '\uFEFF' + data.map(row => row.map(cells).join(',')).join('\r\n');
+}
+function exportJobsCsv() {
+  const rows = visibleTaskRows();
+  if (!rows.length) return;
+  const blob = new Blob([jobsCsv(rows)], {type:'text/csv;charset=utf-8'});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a'); a.href = url;
+  a.download = `VIP-Jobs-${rows[0].dateKey}-to-${rows[rows.length-1].dateKey}.csv`;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+function renderOutput() {
+  renderExclusions();
+  const rows = visibleTaskRows();
+  const originals = rows.filter(r => r.category === 'Original').length;
+  const recleans = rows.filter(r => r.category === 'Reclean').length;
+  const laborCount = rows.filter(r => r.category === 'Labor').length;
+  document.getElementById('exportCsvButton').disabled = !rows.length;
+  let html = `<div class="summary">Cleaning: ${originals + recleans} (Originals: ${originals} | Recleans: ${recleans}) | Labor: ${laborCount}<br>
+    <span style="font-size:13px;font-weight:normal;color:var(--muted)">Visible tasks only • ${imports.filter(i=>i.enabled).length} imports selected${displaySettings.hideSaturdays ? ' • Saturdays hidden' : ''}</span></div>`;
+  if (!rows.length) html += '<div class="card muted">No visible jobs. Check Loaded Imports, subdivision exclusions, or date settings.</div>';
+  const dates = [...new Set(rows.map(row => row.dateKey))];
+  dates.forEach(key => {
+    const daily = rows.filter(row => row.dateKey === key);
+    const cleaning = daily.filter(row => row.category !== 'Labor');
+    const labor = daily.filter(row => row.category === 'Labor');
+    const rawColumn = items => items.map(row => `<div class="raw-job"><small>${escapeHtml(row.lot)} ${escapeHtml(row.subdivision)} — ${escapeHtml(builderLabel(row.builder))}</small>${escapeHtml(row.raw)}</div>`).join('') || '<div class="muted">No raw data</div>';
+    html += `<div class="date-box"><div class="date-title">${escapeHtml(daily[0].dateStr)}</div><div class="columns">
+      <div class="column"><div class="col-title">Cleaning</div><div class="cleaning-key"><strong>Key:</strong><span><span class="key-dot key-green"></span>Green = Original</span><span><span class="key-dot key-gold"></span>Yellow = Reclean</span></div>
+      ${cleaning.map(row => `<div class="job ${row.type}" title="${escapeHtml(builderLabel(row.builder))}">${escapeHtml(row.lot)} ${escapeHtml(row.subdivision)}</div>`).join('') || '<div class="muted">No cleaning jobs</div>'}</div>
+      <div class="column"><div class="col-title">Cleaning Raw</div>${rawColumn(cleaning)}</div>
+      <div class="column"><div class="col-title">Labor / Other</div>${labor.map(row => `<div class="job ${row.type === 'unknown' ? 'unknown' : 'labor'}">${escapeHtml(row.lot)} ${escapeHtml(row.subdivision)}-${escapeHtml(row.type === 'unknown' ? row.task : row.type)} <button class="delete-btn" aria-label="Remove item" title="Remove item for this session" onclick="removeVisibleTask('${row.id}')"></button></div>`).join('') || '<div class="muted">No labor items</div>'}</div>
+      <div class="column"><div class="col-title">Labor Raw</div>${rawColumn(labor)}</div>
+    </div></div>`;
   });
-
-  let html = `
-    <div class="summary">
-      ${dateLabel(meta.minDate)} - ${dateLabel(meta.maxDate)}<br>
-      Imports Showing: ${visibleImports.length} |
-      Originals: ${meta.originals} |
-      Recleans: ${meta.recleans} |
-      Labor: ${meta.labor}<br>
-      <span style="font-size:13px; font-weight:normal; color:var(--muted);">Selected: ${visibleImports.map(i => escapeHtml(i.name)).join(", ")}${displaySettings.hideSaturdays ? " | Saturdays hidden" : ""}</span>
-    </div>
-  `;
-
-  let grouped = {};
-  allJobs.forEach(j => {
-    if (!grouped[j.dateKey]) grouped[j.dateKey] = [];
-    grouped[j.dateKey].push(j);
-  });
-
-  Object.keys(grouped).sort().forEach(key => {
-    const dateJobs = grouped[key];
-    const label = dateJobs[0].dateStr;
-    let cleaning = [];
-    let labor = [];
-
-    dateJobs.forEach(job => {
-      let hasOriginal = false;
-      let hasReclean = false;
-
-      job.tasks.forEach(rawTask => {
-        let type = classifyTask(rawTask);
-        const rawDisplay = taskRawText(rawTask);
-
-        if (type === "original") {
-          hasOriginal = true;
-          cleaning.push({...job, type:"original", rawDisplay, taskName:taskText(rawTask)});
-        }
-        else if (type === "reclean") {
-          hasReclean = true;
-          cleaning.push({...job, type:"reclean", rawDisplay, taskName:taskText(rawTask)});
-        }
-        else if (type) labor.push({
-          lot: job.lot,
-          subdivision: job.subdivision,
-          type,
-          raw: rawDisplay,
-          rawTask: taskText(rawTask),
-          sourceName: job.sourceName
-        });
-      });
-    });
-
-    cleaning.sort((a,b) => {
-      if (a.type === "original" && b.type === "reclean") return -1;
-      if (a.type === "reclean" && b.type === "original") return 1;
-      return String(a.subdivision).localeCompare(String(b.subdivision)) || a.lot - b.lot;
-    });
-
-    labor.sort((a,b) => String(a.subdivision).localeCompare(String(b.subdivision)) || a.lot - b.lot);
-
-    html += `
-      <div class="date-box">
-        <div class="date-title">${label}</div>
-        <div class="columns">
-          <div class="column">
-            <div class="col-title">Cleaning</div>
-            <div class="cleaning-key">
-              <strong>Key:</strong> <span><span class="key-dot key-green"></span>Green = Original</span>
-              <span><span class="key-dot key-gold"></span>Yellow = Reclean</span>
-            </div>
-            ${cleaning.length ? cleaning.map(job => `
-              <div class="job ${job.type}">${escapeHtml(job.lot)} ${escapeHtml(job.subdivision)}</div>
-            `).join("") : '<div class="muted">No cleaning jobs</div>'}
-          </div>
-          <div class="column">
-            <div class="col-title">Cleaning Raw</div>
-            ${cleaning.length ? cleaning.map(job => `
-              <div class="raw-job"><small>${escapeHtml(job.lot)} ${escapeHtml(job.subdivision)}</small>${escapeHtml(job.rawDisplay)}</div>
-            `).join("") : '<div class="muted">No cleaning raw data</div>'}
-          </div>
-          <div class="column">
-            <div class="col-title">Labor / Other</div>
-            ${labor.length ? labor.map(job => {
-              const typeClass = job.type === "unknown" ? "unknown" : "labor";
-              const text = job.type === "unknown"
-                ? `${job.lot} ${job.subdivision}-${job.rawTask || job.raw}`
-                : `${job.lot} ${job.subdivision}-${job.type}`;
-              return `<div class="job ${typeClass}">${escapeHtml(text)} <button class="delete-btn" aria-label="Remove item" title="Remove item" onclick="this.parentElement.remove()"></button></div>`;
-            }).join("") : '<div class="muted">No labor items</div>'}
-          </div>
-          <div class="column">
-            <div class="col-title">Labor Raw</div>
-            ${labor.length ? labor.map(job => `
-              <div class="raw-job"><small>${escapeHtml(job.lot)} ${escapeHtml(job.subdivision)}-${escapeHtml(job.type)}</small>${escapeHtml(job.raw)}</div>
-            `).join("") : '<div class="muted">No labor raw data</div>'}
-          </div>
-        </div>
-      </div>
-    `;
-  });
-
-  container.innerHTML = html;
+  document.getElementById('output').innerHTML = html;
 }
 
 function escapeHtml(value) {
