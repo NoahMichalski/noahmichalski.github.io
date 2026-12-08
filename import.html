@@ -419,6 +419,7 @@
       <button onclick="clearSources()">Clear All</button>
     </div>
   </div>
+  <div id="storageStatus" class="muted" role="status">Checking saved imports…</div>
   <div id="sourceList" class="source-list"></div>
 </div>
 
@@ -428,7 +429,7 @@
   <div class="row"><select id="excludeSubdivisionSelect" aria-label="Subdivision to exclude"></select><button onclick="excludeSelectedSubdivision()">Exclude Subdivision</button></div>
   <div id="excludedSubdivisionList"></div>
 </div>
-<div class="row"><button id="exportCsvButton" onclick="exportJobsCsv()">Export Visible Jobs CSV</button></div>
+<div class="row"><button id="exportCsvButton" onclick="exportJobsCsv()">Export Visible Jobs CSV</button><button onclick="restoreRemovedTasks()">Restore Removed Labor Items</button><span class="muted">Imports, settings, exclusions, and removed items save automatically in this browser.</span></div>
 <div id="output"></div>
 
 <button class="gear-btn floating-gear" onclick="openSettings()">⚙️ Short Names</button>
@@ -494,6 +495,7 @@
 </div>
 
 <script>
+function readLocalSetting(key) { try { return localStorage.getItem(key); } catch (_) { return null; } }
 let imports = [];
 let nextImportId = 1;
 
@@ -523,74 +525,109 @@ function shouldHideDate(date) {
   return !!displaySettings.hideSaturdays && date.getDay() === 6;
 }
 
+let importSaveQueue = Promise.resolve();
+let pendingImportSaves = 0;
+let lastImportSaveTime = 0;
+function storageStatus(message, error = false) {
+  const el = document.getElementById('storageStatus');
+  if (el) { el.textContent = message; el.className = error ? 'error' : 'muted'; }
+}
+function importDatabase() {
+  return new Promise((resolve,reject) => {
+    if (typeof indexedDB === 'undefined') { reject(new Error('Browser database unavailable')); return; }
+    const request = indexedDB.open('VIPImportTool',1);
+    request.onupgradeneeded = () => request.result.createObjectStore('state');
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+    request.onblocked = () => reject(new Error('Browser database is blocked'));
+  });
+}
+async function writeImportDatabase(snapshot) {
+  const db = await importDatabase();
+  try { await new Promise((resolve,reject) => {
+    const tx = db.transaction('state','readwrite');
+    tx.objectStore('state').put(snapshot,'imports');
+    tx.oncomplete = resolve;
+    tx.onerror = tx.onabort = () => reject(tx.error || new Error('Browser database save failed'));
+  }); } finally { db.close(); }
+}
+async function readImportDatabase() {
+  const db = await importDatabase();
+  try { return await new Promise((resolve,reject) => {
+    const tx = db.transaction('state','readonly');
+    const request = tx.objectStore('state').get('imports');
+    request.onsuccess = () => resolve(request.result || null);
+    request.onerror = () => reject(request.error);
+  }); } finally { db.close(); }
+}
 function saveImportsToStorage() {
+  let snapshot;
   try {
-    const safeImports = imports.map(src => ({
-      id: src.id,
-      name: src.name,
-      builder: src.builder,
-      enabled: !!src.enabled,
-      jobs: (src.jobs || []).map(job => ({
-        lot: job.lot,
-        subdivision: job.subdivision,
-        date: job.date instanceof Date ? job.date.toISOString() : job.date,
-        dateKey: job.dateKey,
-        dateStr: job.dateStr,
-        tasks: job.tasks || []
-      })),
-      rawRows: src.rawRows || [],
-      debug: src.debug || ""
-    }));
-
-    localStorage.setItem(IMPORT_STORAGE_KEY, JSON.stringify(safeImports));
-    localStorage.setItem(IMPORT_NEXT_ID_KEY, String(nextImportId));
-  } catch (err) {
-    console.warn("Could not save imports to localStorage", err);
-  }
-}
-
-function loadImportsFromStorage() {
+    lastImportSaveTime = Math.max(Date.now(),lastImportSaveTime+1);
+    snapshot = {version:31, savedAt:lastImportSaveTime, nextId:nextImportId, imports:imports.map(src => ({
+      id:src.id, name:src.name, builder:src.builder, enabled:!!src.enabled,
+      jobs:(src.jobs || []).map(job => ({...job, date:dateKey(job.date)})),
+      rawRows:src.rawRows || [], debug:src.debug || ''
+    }))};
+    // Take an independent snapshot before the user can change any jobs.
+    snapshot = JSON.parse(JSON.stringify(snapshot));
+  } catch (error) { storageStatus('NOT SAVED: ' + error.message, true); return Promise.resolve(false); }
+  let localSaved = false;
   try {
-    const raw = localStorage.getItem(IMPORT_STORAGE_KEY);
-    if (!raw) return;
-
-    const saved = JSON.parse(raw);
-    if (!Array.isArray(saved)) return;
-
-    imports = saved.map(src => ({
-      id: Number(src.id) || nextImportId++,
-      name: src.name || "Saved import",
-      builder: src.builder || "unknown",
-      enabled: src.enabled !== false,
-      rawRows: src.rawRows || [],
-      debug: src.debug || "Saved import loaded from browser storage. Raw rows/debug are shown if this version saved them with the import.",
-      jobs: (src.jobs || []).map(job => {
-        const d = parseFlexibleDate(job.date);
-        return {
-          lot: job.lot,
-          subdivision: job.subdivision,
-          date: d,
-          dateKey: d ? dateKey(d) : job.dateKey,
-          dateStr: d ? dateLabel(d) : job.dateStr,
-          tasks: job.tasks || []
-        };
-      }).filter(job => job.lot && job.subdivision && job.date && !isNaN(job.date.getTime()))
-    }));
-
-    const savedNext = parseInt(localStorage.getItem(IMPORT_NEXT_ID_KEY), 10);
-    const maxId = imports.reduce((m, src) => Math.max(m, Number(src.id) || 0), 0);
-    nextImportId = Math.max(isNaN(savedNext) ? 1 : savedNext, maxId + 1);
-  } catch (err) {
-    console.warn("Could not load imports from localStorage", err);
-    imports = [];
-    nextImportId = 1;
+    localStorage.setItem(IMPORT_STORAGE_KEY,JSON.stringify(snapshot));
+    localSaved = true;
+  } catch (_) {}
+  if (localSaved) storageStatus(`Saved locally: ${snapshot.imports.length} import(s).`);
+  else storageStatus('Saving imports to browser database…');
+  pendingImportSaves++;
+  importSaveQueue = importSaveQueue.then(async () => {
+    if (localSaved) return true;
+    try {
+      await writeImportDatabase(snapshot);
+      if (snapshot.savedAt === lastImportSaveTime) storageStatus(`Saved locally in browser database: ${snapshot.imports.length} import(s).`);
+      return true;
+    } catch (error) {
+      storageStatus('NOT SAVED: Browser storage is full or blocked. Keep this page open and export your CSV before refreshing. ' + error.message, true);
+      return false;
+    }
+  }).finally(() => { pendingImportSaves--; });
+  return importSaveQueue;
+}
+async function loadImportsFromStorage() {
+  const candidates=[];
+  let accessible=false;
+  let failure='';
+  try {
+    const raw=localStorage.getItem(IMPORT_STORAGE_KEY);
+    accessible=true;
+    if (raw) {
+      const value=JSON.parse(raw);
+      candidates.push(Array.isArray(value) ? {savedAt:0,imports:value} : value);
+    }
+  } catch (error) { failure=error.message; }
+  try { const backup=await readImportDatabase(); accessible=true; if (backup) candidates.push(backup); }
+  catch (error) { failure=failure || error.message; }
+  const snapshot=candidates.filter(s=>s && Array.isArray(s.imports)).sort((a,b)=>(b.savedAt||0)-(a.savedAt||0))[0];
+  if (!snapshot) {
+    storageStatus(accessible && !failure ? 'No saved imports yet.' : 'No imports restored. Browser storage may be unavailable: ' + failure, !!failure);
+    return;
   }
+  lastImportSaveTime=snapshot.savedAt || 0;
+  imports=snapshot.imports.map(src => ({...src, id:Number(src.id) || nextImportId++, enabled:src.enabled !== false,
+    jobs:(src.jobs || []).map(job => {
+      const date=parseFlexibleDate(job.dateKey || job.date);
+      if (!date || isNaN(date.getTime())) throw new Error('A saved job has an invalid date. Saved data has been preserved.');
+      return {...job,date,dateKey:dateKey(date),dateStr:dateLabel(date)};
+    })
+  }));
+  nextImportId=Math.max(Number(snapshot.nextId)||1, ...imports.map(src=>src.id+1));
+  storageStatus(`Restored ${imports.length} saved import(s).`);
 }
+function clearSavedImportsOnly() { return saveImportsToStorage(); }
+window.addEventListener('beforeunload', event => {
+  if (pendingImportSaves) { event.preventDefault(); event.returnValue=''; }
+});
 
-function clearSavedImportsOnly() {
-  localStorage.removeItem(IMPORT_STORAGE_KEY);
-  localStorage.removeItem(IMPORT_NEXT_ID_KEY);
-}
 
 const DEFAULT_SHORTCUT_TEXT = `Piatt P West = Piatts
 Piatts P West = Piatts
@@ -624,9 +661,9 @@ Install Screens = ignore`;
 
 const BUILTIN_JOB_SHORTCUT_TEXT = DEFAULT_JOB_SHORTCUT_TEXT;
 
-let shortcutTextRaw = localStorage.getItem("vipImportShortcutsV19") || DEFAULT_SHORTCUT_TEXT;
+let shortcutTextRaw = readLocalSetting("vipImportShortcutsV19") || DEFAULT_SHORTCUT_TEXT;
 let shortcutRules = parseShortcutRules(BUILTIN_SHORTCUT_TEXT + "\n" + shortcutTextRaw);
-let jobShortcutTextRaw = localStorage.getItem("vipImportJobShortcutsV19") || DEFAULT_JOB_SHORTCUT_TEXT;
+let jobShortcutTextRaw = readLocalSetting("vipImportJobShortcutsV19") || DEFAULT_JOB_SHORTCUT_TEXT;
 let jobShortcutRules = parseShortcutRules(BUILTIN_JOB_SHORTCUT_TEXT + "\n" + jobShortcutTextRaw);
 
 function parseShortcutRules(text) {
@@ -1827,6 +1864,8 @@ function setAllSources(value) {
 }
 
 function clearSources() {
+  removedVisibleTasks.clear();
+  saveRemovedTasks();
   imports = [];
   clearSavedImportsOnly();
   renderSources();
@@ -1841,7 +1880,13 @@ let excludedSubdivisions = (() => {
   try { const saved = JSON.parse(localStorage.getItem(EXCLUSIONS_KEY) || '[]'); return Array.isArray(saved) ? saved.filter(x => x && typeof x.builder === 'string' && typeof x.name === 'string') : []; }
   catch (_) { return []; }
 })();
-const removedVisibleTasks = new Set();
+const REMOVED_TASKS_KEY = 'vipImportRemovedTasksV30';
+const removedVisibleTasks = (() => {
+  try { const saved = JSON.parse(localStorage.getItem(REMOVED_TASKS_KEY) || '[]'); return new Set(Array.isArray(saved) ? saved.filter(id => typeof id === 'string') : []); }
+  catch (_) { return new Set(); }
+})();
+function saveRemovedTasks() { localStorage.setItem(REMOVED_TASKS_KEY, JSON.stringify([...removedVisibleTasks])); }
+function restoreRemovedTasks() { removedVisibleTasks.clear(); saveRemovedTasks(); renderOutput(); }
 function builderLabel(builder) { return BUILDER_NAMES[builder] || builder; }
 function subdivisionKey(name) {
   return String(name || '').replace(/\s*\*(Fischer|Arbor|Epcon)\s*$/i, '').trim().replace(/\s+/g, ' ').toLowerCase();
@@ -1904,7 +1949,7 @@ function visibleTaskRows() {
   return rows.sort((a,b) => a.dateKey.localeCompare(b.dateKey) || categoryRank[a.category]-categoryRank[b.category] ||
     builderRank(a.builder)-builderRank(b.builder) || a.subdivision.localeCompare(b.subdivision) || a.lot-b.lot || a.task.localeCompare(b.task));
 }
-function removeVisibleTask(id) { removedVisibleTasks.add(id); renderOutput(); }
+function removeVisibleTask(id) { removedVisibleTasks.add(id); saveRemovedTasks(); renderOutput(); }
 function jobsCsv(rows) {
   const cells = value => {
     let text = String(value ?? '');
@@ -1941,11 +1986,11 @@ function renderOutput() {
     const cleaning = daily.filter(row => row.category !== 'Labor');
     const labor = daily.filter(row => row.category === 'Labor');
     const rawColumn = items => items.map(row => `<div class="raw-job"><small>${escapeHtml(row.lot)} ${escapeHtml(row.subdivision)} — ${escapeHtml(builderLabel(row.builder))}</small>${escapeHtml(row.raw)}</div>`).join('') || '<div class="muted">No raw data</div>';
-    html += `<div class="date-box"><div class="date-title">${escapeHtml(daily[0].dateStr)}</div><div class="columns">
+    html += `<div class="date-box"><div class="date-title">${escapeHtml(daily[0].dateStr)}<div style="font-size:14px;font-weight:normal;color:var(--text);margin-top:8px;line-height:1.5">Cleaning: ${cleaning.length} (Originals: ${cleaning.filter(row => row.category === 'Original').length} | Recleans: ${cleaning.filter(row => row.category === 'Reclean').length}) | Labor: ${labor.length}</div></div><div class="columns">
       <div class="column"><div class="col-title">Cleaning</div><div class="cleaning-key"><strong>Key:</strong><span><span class="key-dot key-green"></span>Green = Original</span><span><span class="key-dot key-gold"></span>Yellow = Reclean</span></div>
       ${cleaning.map(row => `<div class="job ${row.type}" title="${escapeHtml(builderLabel(row.builder))}">${escapeHtml(row.lot)} ${escapeHtml(row.subdivision)}</div>`).join('') || '<div class="muted">No cleaning jobs</div>'}</div>
       <div class="column"><div class="col-title">Cleaning Raw</div>${rawColumn(cleaning)}</div>
-      <div class="column"><div class="col-title">Labor / Other</div>${labor.map(row => `<div class="job ${row.type === 'unknown' ? 'unknown' : 'labor'}">${escapeHtml(row.lot)} ${escapeHtml(row.subdivision)}-${escapeHtml(row.type === 'unknown' ? row.task : row.type)} <button class="delete-btn" aria-label="Remove item" title="Remove item for this session" onclick="removeVisibleTask('${row.id}')"></button></div>`).join('') || '<div class="muted">No labor items</div>'}</div>
+      <div class="column"><div class="col-title">Labor / Other</div>${labor.map(row => `<div class="job ${row.type === 'unknown' ? 'unknown' : 'labor'}">${escapeHtml(row.lot)} ${escapeHtml(row.subdivision)}-${escapeHtml(row.type === 'unknown' ? row.task : row.type)} <button class="delete-btn" aria-label="Remove item" title="Remove item (saved in this browser)" onclick="removeVisibleTask('${row.id}')"></button></div>`).join('') || '<div class="muted">No labor items</div>'}</div>
       <div class="column"><div class="col-title">Labor Raw</div>${rawColumn(labor)}</div>
     </div></div>`;
   });
@@ -1963,9 +2008,14 @@ function escapeHtml(value) {
 
 document.addEventListener("keydown", e => { if (e.key === "Escape") closeSettings(); });
 
-loadImportsFromStorage();
-renderSources();
-renderOutput();
+async function initializeImports() {
+  const controls = [...document.querySelectorAll('button, input, select, textarea')];
+  controls.forEach(control => control.disabled = true);
+  try { await loadImportsFromStorage(); }
+  catch (error) { storageStatus("Could not restore imports: " + error.message, true); }
+  finally { controls.forEach(control => control.disabled = false); renderSources(); renderOutput(); }
+}
+initializeImports();
 </script>
 
 </body>
